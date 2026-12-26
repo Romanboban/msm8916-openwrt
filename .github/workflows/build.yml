@@ -4,18 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       device:
-        description: 'Target device (all = build all devices)'
+        description: 'Target device'
         required: false
         type: choice
-        default: all
+        default: uz801
         options:
-          - all
           - uz801
-          - uf02
 
 env:
-  UPLOAD_FIRMWARE: true
-  TZ: Europe/Madrid
+  UPLOAD_FIRMWARE: "true"
+  TZ: Europe/Kyiv
 
 jobs:
   resolve-version:
@@ -23,17 +21,17 @@ jobs:
     outputs:
       openwrt_version: ${{ steps.resolve.outputs.version }}
     steps:
-    - name: Resolve latest stable OpenWrt 25.12.x tag
-      id: resolve
-      run: |
-        VERSION=$(git ls-remote --tags https://git.openwrt.org/openwrt/openwrt.git 'v25.12.*' \
-          | grep -oP 'v25\.12\.\d+$' | sort -V | tail -1)
-        if [ -z "$VERSION" ]; then
-          echo "ERROR: Could not resolve a stable OpenWrt 25.12.x version"
-          exit 1
-        fi
-        echo "Resolved OpenWrt version: $VERSION"
-        echo "version=$VERSION" >> $GITHUB_OUTPUT
+      - name: Resolve latest stable OpenWrt 25.12.x tag
+        id: resolve
+        run: |
+          VERSION=$(git ls-remote --tags https://git.openwrt.org/openwrt/openwrt.git 'v25.12.*' \
+            | grep -oP 'v25\.12\.\d+$' | sort -V | tail -1)
+          if [ -z "$VERSION" ]; then
+            echo "ERROR: Could not resolve a stable OpenWrt 25.12.x version"
+            exit 1
+          fi
+          echo "Resolved OpenWrt version: $VERSION"
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
 
   build:
     needs: resolve-version
@@ -42,85 +40,98 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJSON((inputs.device == 'all' || inputs.device == '') && '["uz801","uf02"]' || format('["{0}"]', inputs.device)) }}
+        device: ["uz801"]
 
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-    - name: Initialization environment
-      env:
-        DEBIAN_FRONTEND: noninteractive
-      run: |
-        sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-        sudo docker image prune --all --force
-        sudo -E apt-get -qq update
-        sudo -E ./devenv/dependencies.sh
-        sudo -E apt-get -qq autoremove --purge
-        sudo -E apt-get -qq clean
-        sudo timedatectl set-timezone "$TZ"
+      - name: Initialization environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force
+          sudo -E apt-get -qq update
+          sudo -E ./devenv/dependencies.sh
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+          sudo timedatectl set-timezone "$TZ"
 
-    - name: Clone OpenWrt source code
-      run: |
-        echo "Using OpenWrt ${{ needs.resolve-version.outputs.openwrt_version }}"
-        git clone https://git.openwrt.org/openwrt/openwrt.git openwrt
-        git -C openwrt checkout ${{ needs.resolve-version.outputs.openwrt_version }}
+      - name: Clone OpenWrt source code
+        run: |
+          echo "Using OpenWrt ${{ needs.resolve-version.outputs.openwrt_version }}"
+          git clone https://git.openwrt.org/openwrt/openwrt.git openwrt
+          git -C openwrt checkout ${{ needs.resolve-version.outputs.openwrt_version }}
 
-    - name: Load msm89xx target and packages
-      run: |
-        chmod +x apply_patches.sh
-        ./apply_patches.sh openwrt
-        mv msm89xx openwrt/target/linux/msm89xx
-        mv packages openwrt/package/msm8916
+      - name: Load msm89xx target and packages
+        run: |
+          chmod +x apply_patches.sh
+          ./apply_patches.sh openwrt
+          mv msm89xx openwrt/target/linux/msm89xx
+          mv packages openwrt/package/msm8916
 
-    - name: Update and install feeds
-      run: |
-        cd openwrt
-        rm -rf tmp
-        ./scripts/feeds update -a
-        ./scripts/feeds install -a
+      - name: Update and install feeds
+        run: |
+          cd openwrt
+          rm -rf tmp
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
 
-    - name: Load diffconfig
-      run: |
-        DEVICE="${{ matrix.device }}"
-        DIFFCONFIG="diffconfig_${DEVICE}"
-        [ -f "$DIFFCONFIG" ] && mv "$DIFFCONFIG" openwrt/.config
+      - name: Load diffconfig
+        run: |
+          DEVICE="${{ matrix.device }}"
+          DIFFCONFIG="diffconfig_${DEVICE}"
+          if [ ! -f "$DIFFCONFIG" ]; then
+            echo "ERROR: Missing $DIFFCONFIG"
+            exit 1
+          fi
+          cp "$DIFFCONFIG" openwrt/.config
 
-    - name: Download package
-      id: package
-      run: |
-        cd openwrt
-        make defconfig
-        make download -j8
-        find dl -size -1024c -exec rm -f {} \; || true
+      - name: Download package
+        id: package
+        run: |
+          cd openwrt
+          make defconfig
+          make download -j8
+          find dl -size -1024c -exec rm -f {} \; || true
 
-    - name: Compile the firmware
-      id: compile
-      run: |
-        cd openwrt
-        echo -e "$(nproc) thread compile"
-        make -j$(nproc) || make -j1 || make -j1 V=s
-        echo "status=success" >> $GITHUB_OUTPUT
-        echo "FILE_DATE=$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+      - name: Compile the firmware
+        id: compile
+        run: |
+          cd openwrt
+          echo -e "$(nproc) thread compile"
+          make -j$(nproc) || make -j1 || make -j1 V=s
+          echo "status=success" >> $GITHUB_OUTPUT
+          echo "FILE_DATE=$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
 
-    - name: Organize files
-      id: organize
-      if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
-      run: |
-        cd openwrt/bin/targets/*/*
-        rm -rf packages
-        echo "FIRMWARE=$PWD" >> $GITHUB_ENV
-        echo "status=success" >> $GITHUB_OUTPUT
+      - name: Organize files
+        id: organize
+        if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+        run: |
+          TARGET_DIR=$(find openwrt/bin/targets -mindepth 2 -maxdepth 2 -type d | head -n 1)
+          if [ -z "$TARGET_DIR" ]; then
+            echo "ERROR: Target output directory not found"
+            exit 1
+          fi
+          rm -rf "$TARGET_DIR/packages"
+          mkdir -p artifacts_fw
+          shopt -s nullglob
+          cp -v \
+            "$TARGET_DIR"/openwrt-msm89xx-*-squashfs-gpt_both0.bin \
+            "$TARGET_DIR"/openwrt-msm89xx-*-squashfs-boot.img \
+            "$TARGET_DIR"/openwrt-msm89xx-*-squashfs-system.img \
+            "$TARGET_DIR"/openwrt-msm89xx-*.manifest \
+            "$TARGET_DIR"/openwrt-msm89xx-*-flash.sh \
+            "$TARGET_DIR"/openwrt-msm89xx-*-firmware.zip \
+            artifacts_fw/ || true
+          ls -la artifacts_fw/
+          echo "status=success" >> $GITHUB_OUTPUT
 
-    - name: Upload firmware
-      uses: actions/upload-artifact@v4
-      if: steps.organize.outputs.status == 'success' && !cancelled()
-      with:
-        name: openwrt_firmware_${{ matrix.device }}_${{needs.resolve-version.outputs.openwrt_version}}_${{ env.FILE_DATE }}
-        path: |
-          ${{ env.FIRMWARE }}/openwrt-msm89xx-*-squashfs-gpt_both0.bin
-          ${{ env.FIRMWARE }}/openwrt-msm89xx-*-squashfs-boot.img
-          ${{ env.FIRMWARE }}/openwrt-msm89xx-*-squashfs-system.img
-          ${{ env.FIRMWARE }}/openwrt-msm89xx-*.manifest
-          ${{ env.FIRMWARE }}/openwrt-msm89xx-*-flash.sh
-          ${{ env.FIRMWARE }}/openwrt-msm89xx-*-firmware.zip
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        if: steps.organize.outputs.status == 'success' && !cancelled()
+        with:
+          name: openwrt_firmware_${{ matrix.device }}_${{ needs.resolve-version.outputs.openwrt_version }}_${{ env.FILE_DATE }}
+          path: artifacts_fw/
+          if-no-files-found: warn
